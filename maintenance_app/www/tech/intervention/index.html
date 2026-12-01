@@ -2578,6 +2578,12 @@ const EXISTING_TECH_SIGNATURE = {{ (mi.custom_tech_signature or '') | tojson }};
 const EXISTING_QUALITY_SCORE = "{{ mi.custom_quality_score or '' }}";
 const EXISTING_HSE_SCORE = "{{ mi.custom_hse_score or '' }}";
 
+// GMAO_SIGNATURE_FREEZE_V2
+let confirmed_signature_data = {
+    client: "",
+    tech: ""
+};
+
 let signature_pads = {};
 let signature_touched = {
     client: false,
@@ -2591,6 +2597,15 @@ let signature_confirmed = {
     client: !!EXISTING_CLIENT_SIGNATURE,
     tech: !!EXISTING_TECH_SIGNATURE
 };
+
+confirmed_signature_data.client =
+    EXISTING_CLIENT_SIGNATURE
+        ? normalize_signature_data(EXISTING_CLIENT_SIGNATURE) : "";
+
+confirmed_signature_data.tech =
+    EXISTING_TECH_SIGNATURE
+        ? normalize_signature_data(EXISTING_TECH_SIGNATURE) : "";
+
 
 function normalize_signature_data(data) {
     if (!data) return "";
@@ -2610,24 +2625,35 @@ function setup_signature_pad(canvas_id, type, existing_data) {
         let rect = canvas.getBoundingClientRect();
         let ratio = Math.max(window.devicePixelRatio || 1, 1);
 
-        let saved_signature = null;
+        const new_width = Math.round(rect.width * ratio);
+        const new_height = Math.round(rect.height * ratio);
 
-        if (signature_touched[type]) {
-            saved_signature = canvas.toDataURL("image/png");
+        if (!new_width || !new_height) return;
+        if (canvas.width === new_width && canvas.height === new_height) return;
+
+        const snapshot = document.createElement("canvas");
+        snapshot.width = canvas.width;
+        snapshot.height = canvas.height;
+
+        if (snapshot.width && snapshot.height) {
+            snapshot.getContext("2d").drawImage(canvas, 0, 0);
         }
 
-        canvas.width = rect.width * ratio;
-        canvas.height = rect.height * ratio;
+        canvas.width = new_width;
+        canvas.height = new_height;
 
         ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
         ctx.lineWidth = 2;
         ctx.lineCap = "round";
         ctx.strokeStyle = "#111827";
 
-        if (saved_signature) {
-            load_signature_to_canvas(canvas_id, saved_signature);
-        }
-        else if (existing_data && !signature_touched[type]) {
+        if (signature_touched[type]) {
+            ctx.drawImage(
+                snapshot,
+                0, 0, snapshot.width, snapshot.height,
+                0, 0, rect.width, rect.height
+            );
+        } else if (existing_data) {
             load_signature_to_canvas(canvas_id, existing_data);
         }
     }
@@ -2651,8 +2677,9 @@ function setup_signature_pad(canvas_id, type, existing_data) {
         ctx.beginPath();
         ctx.moveTo(last_point.x, last_point.y);
 
-        // Touching the pad alone is not a signature.
+        // Any new drawing invalidates previous confirmation.
         signature_confirmed[type] = false;
+        confirmed_signature_data[type] = "";
     }
 
     function move(event) {
@@ -2737,6 +2764,7 @@ function clear_signature(type) {
     signature_touched[type] = true;
     signature_has_stroke[type] = false;
     signature_confirmed[type] = false;
+    confirmed_signature_data[type] = "";
 }
 
 /*function mark_signature_saved(type) {
@@ -2819,65 +2847,71 @@ function get_signature_data(type) {
     });
 }
 */
-function mark_signature_saved(type) {
-    if (PWA_MI_DOCSTATUS === 1) return;
+function signature_has_visible_pixels(canvas) {
+    if (!canvas || !canvas.width || !canvas.height) return false;
 
-    let existing =
-        type === "client"
-            ? EXISTING_CLIENT_SIGNATURE
-            : EXISTING_TECH_SIGNATURE;
+    try {
+        const pixels = canvas.getContext("2d").getImageData(
+            0, 0, canvas.width, canvas.height
+        ).data;
 
-    // If an existing saved signature is displayed and the user has not edited/cleared it,
-    // it remains valid and can be confirmed again.
-    if (existing && !signature_touched[type]) {
-        signature_confirmed[type] = true;
-
-        frappe.show_alert({
-            message:
-                type === "client"
-                    ? "Client signature confirmed"
-                    : "Technician signature confirmed",
-            indicator: "green"
-        });
-        return;
+        for (let i = 3; i < pixels.length; i += 4) {
+            if (pixels[i] > 0) return true;
+        }
+    } catch (error) {
+        return false;
     }
 
-    // New signatures require at least one real drawing stroke. A tap alone is rejected.
-    if (!signature_has_stroke[type]) {
-        signature_confirmed[type] = false;
+    return false;
+}
 
-        frappe.msgprint(
-            type === "client"
-                ? "Please sign before confirming the client signature."
-                : "Please sign before confirming the technician signature."
-        );
-        return;
+function mark_signature_saved(type) {
+    if (PWA_MI_DOCSTATUS === 1) return;
+    if (type !== "client" && type !== "tech") return;
+
+    const existing = type === "client"
+        ? EXISTING_CLIENT_SIGNATURE
+        : EXISTING_TECH_SIGNATURE;
+
+    const canvas_id = type === "client"
+        ? "client_signature_pad"
+        : "tech_signature_pad";
+
+    const pad = signature_pads[canvas_id];
+
+    if (existing && !signature_touched[type]) {
+        confirmed_signature_data[type] =
+            normalize_signature_data(existing);
+    } else {
+        if (
+            !pad
+            || !signature_has_stroke[type]
+            || !signature_has_visible_pixels(pad.canvas)
+        ) {
+            signature_confirmed[type] = false;
+            confirmed_signature_data[type] = "";
+            frappe.msgprint("Please draw a valid signature first.");
+            return;
+        }
+
+        // Freeze the PNG immediately when confirmed.
+        confirmed_signature_data[type] =
+            pad.canvas.toDataURL("image/png");
     }
 
     signature_confirmed[type] = true;
 
     frappe.show_alert({
-        message:
-            type === "client"
-                ? "Client signature confirmed"
-                : "Technician signature confirmed",
+        message: type === "client"
+            ? "Client signature confirmed"
+            : "Technician signature confirmed",
         indicator: "green"
     });
 }
 
 function get_signature_data(type) {
-    let existing = type === "client" ? EXISTING_CLIENT_SIGNATURE : EXISTING_TECH_SIGNATURE;
-
-    // Keep the previously saved signature if the user has not edited it.
-    if (!signature_touched[type] && existing) {
-        return existing;
-    }
-
-    let canvas_id = type === "client" ? "client_signature_pad" : "tech_signature_pad";
-    let pad = signature_pads[canvas_id];
-    if (!pad || !signature_confirmed[type]) return "";
-
-    return pad.canvas.toDataURL("image/png");
+    if (!signature_confirmed[type]) return "";
+    return confirmed_signature_data[type] || "";
 }
 
 function save_client_confirmation(mi_name) {
@@ -2937,8 +2971,16 @@ function save_client_confirmation(mi_name) {
             }
 
             doc.custom_signatory_name = signatory_name;
-            doc.custom_client_signature = get_signature_data("client");
-            doc.custom_tech_signature = get_signature_data("tech");
+            const client_png = get_signature_data("client");
+            const tech_png = get_signature_data("tech");
+
+            if (!client_png || !tech_png) {
+                frappe.msgprint("Please confirm both signatures before saving.");
+                return;
+            }
+
+            doc.custom_client_signature = client_png;
+            doc.custom_tech_signature = tech_png;
             doc.custom_quality_score = quality_score;
             doc.custom_hse_score = hse_score;
 
